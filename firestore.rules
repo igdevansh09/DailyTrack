@@ -9,7 +9,6 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Unique @username lookup: single-doc get allowed for pre-signup availability check; list blocked
     match /usernames/{handle} {
       allow get: if true;
       allow list: if false;
@@ -19,7 +18,16 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Public profile summary (1 read per friend)
+    // Real Squad registry: prevents joining non-existent codes by typo
+    match /squads/{code} {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isSignedIn()
+        && code.matches('^[A-Z0-9]{4,12}$')
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update, delete: if false;
+    }
+
     match /users/{uid} {
       allow read: if isSignedIn();
       allow create: if isOwner(uid);
@@ -28,7 +36,6 @@ service cloud.firestore {
             || request.resource.data.username == resource.data.username);
       allow delete: if false;
 
-      // Private task state with server-enforced daily lock
       match /private/state {
         allow read: if isOwner(uid);
         allow create: if isOwner(uid);
@@ -44,13 +51,11 @@ service cloud.firestore {
         && prev.lockedDate is string
         && prev.lockedDate.size() == 10;
 
-      // Unlocking is permitted only when rolling over to a strictly newer YYYY-MM-DD date
       let isNewDayRollover = wasLocked
         && ('lastDate' in next)
         && next.lastDate is string
         && next.lastDate > prev.lockedDate;
 
-      // On the same locked day: cannot unlock, cannot drop locked IDs, cannot shrink tasks below locked count
       let preservesCurrentLock = wasLocked
         && ('lockedDate' in next)
         && next.lockedDate == prev.lockedDate
