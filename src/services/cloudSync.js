@@ -4,6 +4,7 @@ import {
   sendPasswordResetEmail,
   signOut,
   deleteUser,
+  updateProfile,
 } from "firebase/auth";
 import {
   doc,
@@ -24,6 +25,10 @@ import {
   getTodayKey,
 } from "../utils/dates";
 import { DEFAULT_LOCK, DEFAULT_SETTINGS, DEFAULT_TASKS } from "./localStore";
+
+// Prevents onAuthStateChanged from reading Firestore before signup batch commits
+let pendingAuthSync = Promise.resolve();
+export const waitForPendingAuthSync = () => pendingAuthSync;
 
 export const normalizeUsername = (raw) =>
   String(raw || "")
@@ -67,6 +72,55 @@ export const checkUsernameAvailable = async (rawHandle) => {
   return !snap.exists();
 };
 
+export const claimUsernameForExistingUser = async ({
+  uid,
+  username,
+  displayName,
+}) => {
+  assertConfigured();
+  const handle = normalizeUsername(username);
+  if (!isValidUsername(handle)) {
+    throw new Error(
+      "Username must be 3-20 characters (lowercase letters, numbers, underscores).",
+    );
+  }
+
+  const available = await checkUsernameAvailable(handle);
+  if (!available) {
+    throw new Error(`@${handle} is already taken.`);
+  }
+
+  const cleanName =
+    String(displayName || handle)
+      .trim()
+      .slice(0, 32) || handle;
+
+  if (auth.currentUser && auth.currentUser.uid === uid) {
+    await updateProfile(auth.currentUser, { displayName: cleanName }).catch(
+      () => {},
+    );
+  }
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, "usernames", handle), {
+    uid,
+    createdAt: serverTimestamp(),
+  });
+  batch.set(
+    doc(db, "users", uid),
+    {
+      uid,
+      username: handle,
+      displayName: cleanName,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true },
+  );
+  await batch.commit();
+
+  return { uid, username: handle, displayName: cleanName };
+};
+
 export const signUpWithUsername = async ({
   email,
   password,
@@ -90,70 +144,81 @@ export const signUpWithUsername = async ({
     String(displayName || handle)
       .trim()
       .slice(0, 32) || handle;
-  const cred = await createUserWithEmailAndPassword(
-    auth,
-    email.trim(),
-    password,
-  );
-  const uid = cred.user.uid;
-  const today = getTodayKey();
 
-  const publicProfile = {
-    uid,
-    username: handle,
-    displayName: cleanName,
-    squadCode: null,
-    squadName: null,
-    expoPushToken: null,
-    todayDate: today,
-    todayPct: 0,
-    todayCompleted: 0,
-    todayTotal: DEFAULT_TASKS.length,
-    todayLocked: false,
-    streak: 0,
-    lockedStreak: 0,
-    avg7d: 0,
-    publicTasks: DEFAULT_TASKS.filter((t) => t.isPublic).map((t) => ({
-      id: t.id,
-      title: t.title,
-      completed: t.completed,
-    })),
-    heatmap: {},
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-
-  const privateState = {
-    tasks: DEFAULT_TASKS,
-    history: [],
-    lastDate: today,
-    lockedDate: null,
-    lockedTaskIds: [],
-    pendingDeletes: [],
-    settings: DEFAULT_SETTINGS,
-    updatedAt: serverTimestamp(),
-  };
+  let releaseAuthSync;
+  pendingAuthSync = new Promise((resolve) => {
+    releaseAuthSync = resolve;
+  });
 
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, "usernames", handle), {
-      uid,
-      createdAt: serverTimestamp(),
-    });
-    batch.set(doc(db, "users", uid), publicProfile);
-    batch.set(doc(db, "users", uid, "private", "state"), privateState);
-    await batch.commit();
-  } catch (err) {
-    // Roll back Auth account if batch commit fails (e.g. username race condition)
-    try {
-      await deleteUser(cred.user);
-    } catch {
-      // Ignore cleanup failure
-    }
-    throw err;
-  }
+    const cred = await createUserWithEmailAndPassword(
+      auth,
+      email.trim(),
+      password,
+    );
+    const uid = cred.user.uid;
+    const today = getTodayKey();
 
-  return { uid, profile: publicProfile };
+    await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
+
+    const publicProfile = {
+      uid,
+      username: handle,
+      displayName: cleanName,
+      squadCode: null,
+      squadName: null,
+      expoPushToken: null,
+      todayDate: today,
+      todayPct: 0,
+      todayCompleted: 0,
+      todayTotal: DEFAULT_TASKS.length,
+      todayLocked: false,
+      streak: 0,
+      lockedStreak: 0,
+      avg7d: 0,
+      publicTasks: DEFAULT_TASKS.filter((t) => t.isPublic).map((t) => ({
+        id: t.id,
+        title: t.title,
+        completed: t.completed,
+      })),
+      heatmap: {},
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    const privateState = {
+      tasks: DEFAULT_TASKS,
+      history: [],
+      lastDate: today,
+      lockedDate: null,
+      lockedTaskIds: [],
+      pendingDeletes: [],
+      settings: DEFAULT_SETTINGS,
+      updatedAt: serverTimestamp(),
+    };
+
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, "usernames", handle), {
+        uid,
+        createdAt: serverTimestamp(),
+      });
+      batch.set(doc(db, "users", uid), publicProfile);
+      batch.set(doc(db, "users", uid, "private", "state"), privateState);
+      await batch.commit();
+    } catch (err) {
+      try {
+        await deleteUser(cred.user);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
+
+    return { uid, profile: publicProfile };
+  } finally {
+    releaseAuthSync();
+  }
 };
 
 export const signInWithEmail = async ({ email, password }) => {
@@ -312,7 +377,6 @@ export const joinSquadByCode = async ({ uid, rawCode }) => {
   if (squadSnap.exists()) {
     squadName = squadSnap.data().name || code;
   } else {
-    // Allow joining seeded/legacy codes like NSUT27 if at least one member already uses it
     const memberSnap = await getDocs(
       query(collection(db, "users"), where("squadCode", "==", code), limit(1)),
     );
@@ -381,7 +445,6 @@ export const fetchSquadMembers = async (rawCode) => {
     };
   });
 
-  // Client-side sort avoids requiring a Firestore composite index
   return members.sort((a, b) => {
     if (b.effectiveTodayPct !== a.effectiveTodayPct) {
       return b.effectiveTodayPct - a.effectiveTodayPct;

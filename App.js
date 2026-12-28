@@ -3,7 +3,9 @@ import {
   StyleSheet,
   Text,
   View,
+  TextInput,
   TouchableOpacity,
+  KeyboardAvoidingView,
   AppState,
   Platform,
   Alert,
@@ -35,12 +37,14 @@ import {
   sanitizeTask,
 } from "./src/services/localStore";
 import {
+  claimUsernameForExistingUser,
   createSquad,
   fetchMyCloudState,
   joinSquadByCode,
   leaveSquad,
   signOutUser,
   syncStateToCloud,
+  waitForPendingAuthSync,
 } from "./src/services/cloudSync";
 import {
   registerForExpoPushToken,
@@ -49,6 +53,7 @@ import {
 } from "./src/services/notifications";
 
 import SeasonalOverlay from "./src/components/SeasonalOverlay";
+import UpdateBanner from "./src/components/UpdateBanner";
 import AuthScreen from "./src/screens/AuthScreen";
 import TodayScreen from "./src/screens/TodayScreen";
 import SquadScreen from "./src/screens/SquadScreen";
@@ -71,6 +76,13 @@ function DailyTrackRoot() {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [profile, setProfile] = useState(null);
   const [syncStatus, setSyncStatus] = useState("Synced");
+
+  // Recovery gate for any authenticated account whose Firestore doc lacks `username`
+  const [needsUsername, setNeedsUsername] = useState(false);
+  const [claimHandle, setClaimHandle] = useState("");
+  const [claimDisplayName, setClaimDisplayName] = useState("");
+  const [claimLoading, setClaimLoading] = useState(false);
+  const [claimError, setClaimError] = useState("");
 
   const pushTokenRef = useRef(undefined);
   const hydratedUidRef = useRef(null);
@@ -117,7 +129,6 @@ function DailyTrackRoot() {
     [user?.uid, profile, tasks, history, lock, settings],
   );
 
-  // Midnight rollover check when returning from background for the signed-in user
   const checkForegroundRollover = useCallback(async () => {
     const uid = user?.uid;
     if (!uid || !dataReady || isRollingOverRef.current) return;
@@ -147,7 +158,6 @@ function DailyTrackRoot() {
     return () => sub.remove();
   }, [checkForegroundRollover]);
 
-  // Strict per-UID hydration on auth state change
   useEffect(() => {
     if (!isFirebaseConfigured || !auth) {
       setAuthReady(true);
@@ -158,11 +168,14 @@ function DailyTrackRoot() {
       setAuthReady(true);
 
       if (!firebaseUser) {
-        // Complete state wipe on logout so next user never sees stale data
         hydratedUidRef.current = null;
         pushTokenRef.current = undefined;
         setUser(null);
         setDataReady(false);
+        setNeedsUsername(false);
+        setClaimHandle("");
+        setClaimDisplayName("");
+        setClaimError("");
         setTasks([]);
         setHistory([]);
         setLock(DEFAULT_LOCK);
@@ -172,12 +185,15 @@ function DailyTrackRoot() {
         return;
       }
 
+      // Wait for any in-flight signup batch.commit() so users/{uid} exists before hydrating
+      await waitForPendingAuthSync();
+      if (auth.currentUser?.uid !== firebaseUser.uid) return;
+
       setUser(firebaseUser);
       if (hydratedUidRef.current === firebaseUser.uid) return;
       hydratedUidRef.current = firebaseUser.uid;
       const uid = firebaseUser.uid;
 
-      // Step 1: Load THIS user's local cache immediately (instant offline boot)
       const localState = await loadAndRolloverLocalState(uid);
       if (localState.hasLocalCache) {
         setTasks(localState.tasks);
@@ -188,7 +204,6 @@ function DailyTrackRoot() {
         setDataReady(true);
       }
 
-      // Step 2: Hydrate authoritative cloud state for THIS uid
       try {
         setSyncStatus("Syncing...");
         const [{ profile: cloudProfile, privateState }, token] =
@@ -199,9 +214,18 @@ function DailyTrackRoot() {
 
         if (token) pushTokenRef.current = token;
 
-        if (cloudProfile) {
+        if (cloudProfile?.username) {
           setProfile(cloudProfile);
+          setNeedsUsername(false);
           await saveProfileLocal(uid, cloudProfile);
+        } else {
+          if (cloudProfile) setProfile(cloudProfile);
+          setClaimHandle("");
+          setClaimDisplayName(
+            cloudProfile?.displayName || firebaseUser.displayName || "",
+          );
+          setClaimError("");
+          setNeedsUsername(true);
         }
 
         const today = getTodayKey();
@@ -269,7 +293,6 @@ function DailyTrackRoot() {
             expoPushToken: token || undefined,
           });
         } else {
-          // Fresh account with no cloud privateState yet -> always start clean
           const freshTasks = DEFAULT_TASKS.map((t) => ({ ...t }));
           await replaceAllLocalState(uid, {
             tasks: freshTasks,
@@ -315,6 +338,29 @@ function DailyTrackRoot() {
     if (!dataReady || !user) return;
     syncEveningReminder(settings, tasks);
   }, [dataReady, user, settings, tasks]);
+
+  const handleClaimUsernameSubmit = async () => {
+    if (!user?.uid) return;
+    setClaimLoading(true);
+    setClaimError("");
+    try {
+      const claimed = await claimUsernameForExistingUser({
+        uid: user.uid,
+        username: claimHandle,
+        displayName: claimDisplayName,
+      });
+      const mergedProfile = { ...(profile || {}), ...claimed };
+      setProfile(mergedProfile);
+      await saveProfileLocal(user.uid, mergedProfile);
+      setNeedsUsername(false);
+      fireHaptic("success");
+    } catch (err) {
+      fireHaptic("error");
+      setClaimError(err?.message || "Could not claim username.");
+    } finally {
+      setClaimLoading(false);
+    }
+  };
 
   // Task Actions
   const handleAddTask = async (title) => {
@@ -536,132 +582,212 @@ function DailyTrackRoot() {
     await signOutUser();
   };
 
-  // Boot / Auth Gate
+  const topRightLabel = profile?.username
+    ? `@${profile.username}`
+    : syncStatus === "Offline"
+      ? "Offline"
+      : "Syncing...";
+
+  let content;
   if (!authReady) {
-    return (
+    content = (
       <View style={styles.splashCenter}>
-        <StatusBar style="light" />
         <ActivityIndicator color={NOTION.blueText} />
       </View>
     );
-  }
-
-  if (!user) {
-    return (
-      <>
-        <StatusBar style="light" />
-        {NavBarComponent ? <NavBarComponent style="light" /> : null}
-        <AuthScreen
-          onAuthSuccess={(newProfile) => {
-            if (newProfile) setProfile(newProfile);
-          }}
-        />
-      </>
+  } else if (!user) {
+    content = (
+      <AuthScreen
+        onAuthSuccess={(newProfile) => {
+          if (newProfile?.uid) {
+            setProfile(newProfile);
+            setNeedsUsername(false);
+            saveProfileLocal(newProfile.uid, newProfile);
+          }
+        }}
+      />
     );
-  }
-
-  if (!dataReady) {
-    return (
+  } else if (!dataReady) {
+    content = (
       <View style={styles.splashCenter}>
-        <StatusBar style="light" />
         <ActivityIndicator color={NOTION.blueText} />
         <Text style={styles.loadingText}>Loading your workspace...</Text>
       </View>
     );
-  }
+  } else if (needsUsername) {
+    content = (
+      <KeyboardAvoidingView
+        behavior="padding"
+        style={[
+          styles.claimWrap,
+          {
+            paddingTop: insets.top + 24,
+            paddingBottom: Math.max(insets.bottom, 20),
+          },
+        ]}
+      >
+        <View style={styles.claimCard}>
+          <Text style={styles.claimTitle}>Finish setup</Text>
+          <Text style={styles.claimSub}>
+            Your account does not have a unique @username linked yet. Claim one
+            so your squad can find and nudge you.
+          </Text>
 
-  return (
-    <View style={[styles.container, { paddingTop: insets.top }]}>
-      <StatusBar style="light" />
-      {NavBarComponent ? <NavBarComponent style="light" /> : null}
-      <SeasonalOverlay enabled={settings.seasonalEffects !== false} />
+          <Text style={styles.claimLabel}>USERNAME</Text>
+          <View style={styles.handleInputWrap}>
+            <Text style={styles.atPrefix}>@</Text>
+            <TextInput
+              style={styles.handleInput}
+              placeholder="devansh_09"
+              placeholderTextColor={NOTION.textSubtle}
+              value={claimHandle}
+              onChangeText={(val) => {
+                setClaimHandle(val.toLowerCase().replace(/[^a-z0-9_]/g, ""));
+                if (claimError) setClaimError("");
+              }}
+              autoCapitalize="none"
+              autoCorrect={false}
+              maxLength={20}
+            />
+          </View>
 
-      <View style={styles.topBar}>
-        <View style={styles.tabGroup}>
+          <Text style={styles.claimLabel}>DISPLAY NAME</Text>
+          <TextInput
+            style={styles.claimInput}
+            placeholder="Devansh"
+            placeholderTextColor={NOTION.textSubtle}
+            value={claimDisplayName}
+            onChangeText={setClaimDisplayName}
+            maxLength={32}
+            returnKeyType="done"
+            onSubmitEditing={handleClaimUsernameSubmit}
+          />
+
+          {claimError ? (
+            <Text style={styles.claimError}>{claimError}</Text>
+          ) : null}
+
           <TouchableOpacity
-            style={[
-              styles.tabBtn,
-              activeTab === "today" && styles.tabBtnActive,
-            ]}
-            onPress={() => {
-              fireHaptic("selection");
-              setActiveTab("today");
-            }}
+            style={[styles.claimBtn, claimLoading && { opacity: 0.65 }]}
+            disabled={claimLoading}
+            onPress={handleClaimUsernameSubmit}
+            activeOpacity={0.85}
           >
-            <Text
-              style={[
-                styles.tabText,
-                activeTab === "today" && styles.tabTextActive,
-              ]}
-            >
-              Today
-            </Text>
+            {claimLoading ? (
+              <ActivityIndicator color="#FFFFFF" size="small" />
+            ) : (
+              <Text style={styles.claimBtnText}>Save @username</Text>
+            )}
           </TouchableOpacity>
+
+          <TouchableOpacity style={styles.claimSignOut} onPress={handleSignOut}>
+            <Text style={styles.claimSignOutText}>Sign Out Instead</Text>
+          </TouchableOpacity>
+        </View>
+      </KeyboardAvoidingView>
+    );
+  } else {
+    content = (
+      <View style={[styles.container, { paddingTop: insets.top }]}>
+        <SeasonalOverlay enabled={settings.seasonalEffects !== false} />
+
+        <View style={styles.topBar}>
+          <View style={styles.tabGroup}>
+            <TouchableOpacity
+              style={[
+                styles.tabBtn,
+                activeTab === "today" && styles.tabBtnActive,
+              ]}
+              onPress={() => {
+                fireHaptic("selection");
+                setActiveTab("today");
+              }}
+            >
+              <Text
+                style={[
+                  styles.tabText,
+                  activeTab === "today" && styles.tabTextActive,
+                ]}
+              >
+                Today
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[
+                styles.tabBtn,
+                activeTab === "squad" && styles.tabBtnActive,
+              ]}
+              onPress={() => {
+                fireHaptic("selection");
+                setActiveTab("squad");
+              }}
+            >
+              <Text
+                style={[
+                  styles.tabText,
+                  activeTab === "squad" && styles.tabTextActive,
+                ]}
+              >
+                Squad
+              </Text>
+            </TouchableOpacity>
+          </View>
+
           <TouchableOpacity
-            style={[
-              styles.tabBtn,
-              activeTab === "squad" && styles.tabBtnActive,
-            ]}
+            style={styles.handlePill}
+            activeOpacity={0.75}
             onPress={() => {
               fireHaptic("selection");
               setActiveTab("squad");
             }}
           >
-            <Text
-              style={[
-                styles.tabText,
-                activeTab === "squad" && styles.tabTextActive,
-              ]}
-            >
-              Squad
+            <Text style={styles.handlePillText} numberOfLines={1}>
+              {topRightLabel}
             </Text>
           </TouchableOpacity>
         </View>
 
-        <TouchableOpacity
-          style={styles.handlePill}
-          onPress={() => {
-            fireHaptic("selection");
-            setActiveTab("squad");
-          }}
-        >
-          <Text style={styles.handlePillText}>
-            @{profile?.username || "account"}
-          </Text>
-        </TouchableOpacity>
+        {activeTab === "today" ? (
+          <TodayScreen
+            tasks={tasks}
+            history={history}
+            lock={lock}
+            settings={settings}
+            syncStatus={syncStatus}
+            bottomInset={insets.bottom}
+            onAddTask={handleAddTask}
+            onToggleTask={handleToggleTask}
+            onTogglePublic={handleTogglePublic}
+            onEditTask={handleEditTask}
+            onMoveTask={handleMoveTask}
+            onDeleteOrQueueTask={handleDeleteOrQueueTask}
+            onLockToday={handleLockToday}
+            onToggleReminder={handleToggleReminder}
+            onStepReminderTime={handleStepReminderTime}
+            onToggleSeasonal={handleToggleSeasonal}
+            onRestoreBackup={handleRestoreBackup}
+          />
+        ) : (
+          <SquadScreen
+            user={user}
+            profile={profile}
+            bottomInset={insets.bottom}
+            onCreateSquad={handleCreateSquad}
+            onJoinSquad={handleJoinSquad}
+            onLeaveSquad={handleLeaveSquad}
+            onSignOut={handleSignOut}
+          />
+        )}
       </View>
+    );
+  }
 
-      {activeTab === "today" ? (
-        <TodayScreen
-          tasks={tasks}
-          history={history}
-          lock={lock}
-          settings={settings}
-          syncStatus={syncStatus}
-          bottomInset={insets.bottom}
-          onAddTask={handleAddTask}
-          onToggleTask={handleToggleTask}
-          onTogglePublic={handleTogglePublic}
-          onEditTask={handleEditTask}
-          onMoveTask={handleMoveTask}
-          onDeleteOrQueueTask={handleDeleteOrQueueTask}
-          onLockToday={handleLockToday}
-          onToggleReminder={handleToggleReminder}
-          onStepReminderTime={handleStepReminderTime}
-          onToggleSeasonal={handleToggleSeasonal}
-          onRestoreBackup={handleRestoreBackup}
-        />
-      ) : (
-        <SquadScreen
-          user={user}
-          profile={profile}
-          bottomInset={insets.bottom}
-          onCreateSquad={handleCreateSquad}
-          onJoinSquad={handleJoinSquad}
-          onLeaveSquad={handleLeaveSquad}
-          onSignOut={handleSignOut}
-        />
-      )}
+  return (
+    <View style={styles.root}>
+      <StatusBar style="light" />
+      {NavBarComponent ? <NavBarComponent style="light" /> : null}
+      {content}
+      <UpdateBanner topInset={insets.top} />
     </View>
   );
 }
@@ -675,6 +801,10 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    backgroundColor: NOTION.bg,
+  },
   container: {
     flex: 1,
     backgroundColor: NOTION.bg,
@@ -690,6 +820,95 @@ const styles = StyleSheet.create({
     color: NOTION.textMuted,
     fontSize: 13,
   },
+  claimWrap: {
+    flex: 1,
+    backgroundColor: NOTION.bg,
+    justifyContent: "center",
+    paddingHorizontal: 22,
+  },
+  claimCard: {
+    backgroundColor: NOTION.surface,
+    borderWidth: 1,
+    borderColor: NOTION.border,
+    borderRadius: 10,
+    padding: 20,
+  },
+  claimTitle: {
+    color: NOTION.text,
+    fontSize: 22,
+    fontWeight: "700",
+  },
+  claimSub: {
+    color: NOTION.textMuted,
+    fontSize: 13,
+    lineHeight: 19,
+    marginTop: 6,
+    marginBottom: 16,
+  },
+  claimLabel: {
+    fontSize: 10,
+    fontWeight: "600",
+    letterSpacing: 0.7,
+    color: NOTION.textMuted,
+    marginBottom: 6,
+    marginTop: 10,
+  },
+  handleInputWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: NOTION.bg,
+    borderWidth: 1,
+    borderColor: NOTION.border,
+    borderRadius: 6,
+    paddingHorizontal: 12,
+  },
+  atPrefix: {
+    color: NOTION.blueText,
+    fontSize: 16,
+    fontWeight: "700",
+    marginRight: 4,
+  },
+  handleInput: {
+    flex: 1,
+    color: NOTION.text,
+    fontSize: 15,
+    paddingVertical: 11,
+  },
+  claimInput: {
+    backgroundColor: NOTION.bg,
+    borderWidth: 1,
+    borderColor: NOTION.border,
+    borderRadius: 6,
+    color: NOTION.text,
+    fontSize: 15,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+  },
+  claimError: {
+    color: NOTION.red,
+    fontSize: 12,
+    marginTop: 10,
+  },
+  claimBtn: {
+    backgroundColor: NOTION.blue,
+    borderRadius: 8,
+    paddingVertical: 12,
+    alignItems: "center",
+    marginTop: 18,
+  },
+  claimBtnText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  claimSignOut: {
+    alignItems: "center",
+    marginTop: 14,
+  },
+  claimSignOutText: {
+    color: NOTION.textMuted,
+    fontSize: 12,
+  },
   topBar: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -697,6 +916,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingTop: 8,
     paddingBottom: 6,
+    gap: 12,
   },
   tabGroup: {
     flexDirection: "row",
@@ -726,13 +946,14 @@ const styles = StyleSheet.create({
     backgroundColor: NOTION.surface,
     borderWidth: 1,
     borderColor: NOTION.border,
-    paddingHorizontal: 9,
+    paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 5,
+    maxWidth: 160,
   },
   handlePillText: {
-    color: NOTION.textMuted,
-    fontSize: 11,
-    fontWeight: "500",
+    color: NOTION.text,
+    fontSize: 12,
+    fontWeight: "600",
   },
 });
