@@ -4,6 +4,8 @@ import {
   Text,
   View,
   TouchableOpacity,
+  Pressable,
+  ScrollView,
   Dimensions,
   PanResponder,
   Animated,
@@ -20,7 +22,6 @@ import {
   computeMetrics,
   formatReadableDate,
   formatShortDate,
-  formatShortWeekday,
   getTodayKey,
   normalizeHistoryMap,
 } from "../utils/dates";
@@ -30,20 +31,29 @@ import { fireHaptic } from "../utils/haptics";
 const { width: SCREEN_WIDTH } = Dimensions.get("window");
 
 const Y_AXIS_WIDTH = 34;
-const INITIAL_SPACING = 12;
-const END_SPACING = 12;
+const CHART_HEIGHT = 142;
+const INITIAL_SPACING = 22;
+const END_SPACING = 22;
+const MIN_POINT_SPACING = 44; // Guaranteed gap for 5-char dates (27/12) on small phones
+const PAGE_SIZE = 90; // Keeps SVG width well under Android GPU texture limits
+
 const HEATMAP_WEEKS = 13;
 const HEATMAP_GAP = 3;
 const DAY_LABEL_WIDTH = 16;
 
+const normalizeView = (view) =>
+  view === "90d" || view === "grid" ? "grid" : "trend";
+
 export default function AnalyticsCard({
   historyOrMap,
   todayEntry,
-  defaultView = "7d",
+  defaultView = "trend",
   showStatusTags = true,
   compact = false,
 }) {
-  const [chartView, setChartView] = useState(defaultView);
+  const [chartView, setChartView] = useState(() => normalizeView(defaultView));
+  const [dragMode, setDragMode] = useState("pan"); // 'pan' | 'scrub'
+  const [pageOffset, setPageOffset] = useState(0); // 0 = latest 90d, 1 = previous 90d...
   const [scrubIndex, setScrubIndex] = useState(null);
   const [selectedHeatCell, setSelectedHeatCell] = useState(null);
   const [innerWidth, setInnerWidth] = useState(
@@ -51,24 +61,23 @@ export default function AnalyticsCard({
   );
 
   const fadeAnim = useRef(new Animated.Value(1)).current;
+  const scrollRef = useRef(null);
+  const scrollXRef = useRef(0);
+  const hasAutoScrolledRef = useRef(false);
   const lastScrubIdxRef = useRef(null);
+
   const todayKey = todayEntry?.date || getTodayKey();
 
-  // Smooth native-thread transition when switching 7D / 90D
   useEffect(() => {
     fadeAnim.setValue(0.35);
     Animated.timing(fadeAnim, {
       toValue: 1,
-      duration: 240,
+      duration: 220,
       useNativeDriver: true,
     }).start();
-  }, [chartView, fadeAnim]);
+  }, [chartView, pageOffset, fadeAnim]);
 
-  const plotWidth = Math.max(160, innerWidth - Y_AXIS_WIDTH);
-  const usablePlotWidth = Math.max(
-    100,
-    plotWidth - INITIAL_SPACING - END_SPACING,
-  );
+  const plotViewportWidth = Math.max(160, innerWidth - Y_AXIS_WIDTH);
   const heatCellSize = Math.max(
     9,
     Math.floor(
@@ -77,17 +86,22 @@ export default function AnalyticsCard({
     ),
   );
 
-  const { chartData, metrics, heatmapWeeks, statusTags } = useMemo(() => {
+  const {
+    allChartData,
+    visibleChartData,
+    totalPages,
+    metrics,
+    heatmapWeeks,
+    statusTags,
+  } = useMemo(() => {
     const map = normalizeHistoryMap(historyOrMap);
     const pastEntries = Array.from(map.values())
       .filter((item) => item.date < todayKey)
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .slice(-6);
+      .sort((a, b) => a.date.localeCompare(b.date));
 
-    // 3-char weekday on X-axis prevents overlap on narrow screens; full date shows in tooltip
     const mappedPast = pastEntries.map((item) => ({
       value: item.percentage,
-      label: formatShortWeekday(item.date),
+      label: formatShortDate(item.date),
       fullLabel: formatReadableDate(item.date),
       customLabel:
         typeof item.completed === "number" && typeof item.total === "number"
@@ -114,7 +128,7 @@ export default function AnalyticsCard({
       },
     ];
 
-    const finalChartData =
+    const fullSeries =
       combined.length === 1
         ? [
             {
@@ -127,6 +141,12 @@ export default function AnalyticsCard({
             ...combined,
           ]
         : combined;
+
+    const pages = Math.max(1, Math.ceil(fullSeries.length / PAGE_SIZE));
+    const safePage = Math.min(pageOffset, pages - 1);
+    const endIdx = fullSeries.length - safePage * PAGE_SIZE;
+    const startIdx = Math.max(0, endIdx - PAGE_SIZE);
+    const slice = fullSeries.slice(startIdx, endIdx);
 
     const computedMetrics = computeMetrics(historyOrMap, todayEntry);
     const weeks = buildHeatmapWeeks(historyOrMap, todayEntry, HEATMAP_WEEKS);
@@ -142,23 +162,43 @@ export default function AnalyticsCard({
       : [];
 
     return {
-      chartData: finalChartData,
+      allChartData: fullSeries,
+      visibleChartData: slice,
+      totalPages: pages,
       metrics: computedMetrics,
       heatmapWeeks: weeks,
       statusTags: tags,
     };
-  }, [historyOrMap, todayEntry, todayKey, showStatusTags]);
+  }, [historyOrMap, todayEntry, todayKey, pageOffset, showStatusTags]);
 
-  const pointSpacing =
-    chartData.length > 1 ? usablePlotWidth / (chartData.length - 1) : 60;
+  const count = visibleChartData.length;
+  const minNeededWidth =
+    INITIAL_SPACING + Math.max(1, count - 1) * MIN_POINT_SPACING + END_SPACING;
+  const isScrollable = minNeededWidth > plotViewportWidth + 2;
+
+  const pointSpacing = isScrollable
+    ? MIN_POINT_SPACING
+    : count > 1
+      ? (plotViewportWidth - INITIAL_SPACING - END_SPACING) / (count - 1)
+      : 60;
+
+  const chartContentWidth = isScrollable ? minNeededWidth : plotViewportWidth;
+  const isScrubActive = !isScrollable || dragMode === "scrub";
+
+  // Reset auto-scroll anchor whenever switching back to Trend or changing pages
+  useEffect(() => {
+    hasAutoScrolledRef.current = false;
+    setScrubIndex(null);
+  }, [chartView, pageOffset]);
 
   const panResponder = useMemo(() => {
-    const updateScrubFromX = (x) => {
+    const updateScrubFromViewportX = (viewportX) => {
+      const contentX = viewportX + (isScrollable ? scrollXRef.current : 0);
       const clampedIdx = Math.max(
         0,
         Math.min(
-          chartData.length - 1,
-          Math.round((x - INITIAL_SPACING) / pointSpacing),
+          count - 1,
+          Math.round((contentX - INITIAL_SPACING) / pointSpacing),
         ),
       );
       if (lastScrubIdxRef.current !== clampedIdx) {
@@ -177,12 +217,14 @@ export default function AnalyticsCard({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: (evt) => updateScrubFromX(evt.nativeEvent.locationX),
-      onPanResponderMove: (evt) => updateScrubFromX(evt.nativeEvent.locationX),
+      onPanResponderGrant: (evt) =>
+        updateScrubFromViewportX(evt.nativeEvent.locationX),
+      onPanResponderMove: (evt) =>
+        updateScrubFromViewportX(evt.nativeEvent.locationX),
       onPanResponderRelease: resetScrub,
       onPanResponderTerminate: resetScrub,
     });
-  }, [chartData.length, pointSpacing]);
+  }, [count, pointSpacing, isScrollable]);
 
   const handleCardLayout = (evt) => {
     const measured = Math.floor(evt.nativeEvent.layout.width) - 32;
@@ -191,57 +233,109 @@ export default function AnalyticsCard({
     }
   };
 
+  const handleContentSizeChange = (contentW) => {
+    if (isScrollable && !hasAutoScrolledRef.current) {
+      hasAutoScrolledRef.current = true;
+      const maxScroll = Math.max(0, contentW - plotViewportWidth);
+      scrollXRef.current = maxScroll;
+      scrollRef.current?.scrollTo({ x: maxScroll, animated: false });
+    }
+  };
+
+  const handleTapPoint = (evt) => {
+    const contentX = evt.nativeEvent.locationX;
+    const idx = Math.max(
+      0,
+      Math.min(
+        count - 1,
+        Math.round((contentX - INITIAL_SPACING) / pointSpacing),
+      ),
+    );
+    fireHaptic("selection");
+    setScrubIndex((prev) => (prev === idx ? null : idx));
+  };
+
   const activePoint =
-    scrubIndex !== null && chartData[scrubIndex] ? chartData[scrubIndex] : null;
-  const scrubX =
+    scrubIndex !== null && visibleChartData[scrubIndex]
+      ? visibleChartData[scrubIndex]
+      : null;
+  const scrubContentX =
     scrubIndex !== null ? INITIAL_SPACING + scrubIndex * pointSpacing : 0;
-  const tooltipOnLeft = scrubX > plotWidth * 0.55;
+  const scrubViewportX =
+    scrubContentX - (isScrollable ? scrollXRef.current : 0);
+  const tooltipOnLeft = scrubViewportX > plotViewportWidth * 0.55;
 
   return (
     <View
       style={[styles.card, compact && styles.cardCompact]}
       onLayout={handleCardLayout}
     >
+      {/* Header Row: Graph / Grid Toggle + Pan/Scrub Toggle + Stats */}
       <View style={styles.cardHeader}>
-        <View style={styles.segmentedControl}>
-          <TouchableOpacity
-            style={[
-              styles.segmentBtn,
-              chartView === "7d" && styles.segmentBtnActive,
-            ]}
-            onPress={() => {
-              fireHaptic("selection");
-              setChartView("7d");
-            }}
-          >
-            <Text
+        <View style={styles.leftControls}>
+          <View style={styles.segmentedControl}>
+            <TouchableOpacity
               style={[
-                styles.segmentText,
-                chartView === "7d" && styles.segmentTextActive,
+                styles.segmentBtn,
+                chartView === "trend" && styles.segmentBtnActive,
               ]}
+              onPress={() => {
+                fireHaptic("selection");
+                setChartView("trend");
+              }}
             >
-              7D
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[
-              styles.segmentBtn,
-              chartView === "90d" && styles.segmentBtnActive,
-            ]}
-            onPress={() => {
-              fireHaptic("selection");
-              setChartView("90d");
-            }}
-          >
-            <Text
+              <Text
+                style={[
+                  styles.segmentText,
+                  chartView === "trend" && styles.segmentTextActive,
+                ]}
+              >
+                Graph
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
               style={[
-                styles.segmentText,
-                chartView === "90d" && styles.segmentTextActive,
+                styles.segmentBtn,
+                chartView === "grid" && styles.segmentBtnActive,
               ]}
+              onPress={() => {
+                fireHaptic("selection");
+                setChartView("grid");
+              }}
             >
-              90D
-            </Text>
-          </TouchableOpacity>
+              <Text
+                style={[
+                  styles.segmentText,
+                  chartView === "grid" && styles.segmentTextActive,
+                ]}
+              >
+                Grid
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {chartView === "trend" && isScrollable && (
+            <TouchableOpacity
+              style={[
+                styles.modePill,
+                dragMode === "scrub" && styles.modePillActive,
+              ]}
+              onPress={() => {
+                fireHaptic("selection");
+                setScrubIndex(null);
+                setDragMode((prev) => (prev === "pan" ? "scrub" : "pan"));
+              }}
+            >
+              <Text
+                style={[
+                  styles.modePillText,
+                  dragMode === "scrub" && styles.modePillTextActive,
+                ]}
+              >
+                {dragMode === "scrub" ? "Scrub" : "Pan"}
+              </Text>
+            </TouchableOpacity>
+          )}
         </View>
 
         <View style={styles.statsRow}>
@@ -252,12 +346,13 @@ export default function AnalyticsCard({
           </View>
           <View style={[styles.statPill, { backgroundColor: NOTION.orangeBg }]}>
             <Text style={[styles.statText, { color: NOTION.orange }]}>
-              Streak {metrics.streak}d
+              {metrics.streak}d
             </Text>
           </View>
         </View>
       </View>
 
+      {/* Client-Computed Status Tags */}
       {statusTags.length > 0 && (
         <View style={styles.tagsRow}>
           {statusTags.map((tag) => {
@@ -289,66 +384,114 @@ export default function AnalyticsCard({
       )}
 
       <Animated.View style={{ opacity: fadeAnim }}>
-        {chartView === "7d" ? (
+        {chartView === "trend" ? (
           <>
-            <View style={[styles.chartWrapper, { width: innerWidth }]}>
-              <LineChart
-                areaChart
-                curved
-                disableScroll
-                isAnimated={false}
-                data={chartData}
-                maxValue={100}
-                noOfSections={4}
-                stepValue={25}
-                height={142}
-                width={plotWidth}
-                yAxisLabelWidth={Y_AXIS_WIDTH}
-                yAxisLabelSuffix="%"
-                spacing={pointSpacing}
-                initialSpacing={INITIAL_SPACING}
-                endSpacing={END_SPACING}
-                color={NOTION.blueText}
-                thickness={2.5}
-                startFillColor="rgba(82, 156, 202, 0.28)"
-                endFillColor="rgba(82, 156, 202, 0.01)"
-                startOpacity={0.9}
-                endOpacity={0.05}
-                dataPointsColor={NOTION.orange}
-                dataPointsRadius={4}
-                rulesType="dashed"
-                rulesColor="#2B2B2B"
-                dashWidth={4}
-                dashGap={4}
-                xAxisColor={NOTION.border}
-                yAxisColor="transparent"
-                yAxisTextStyle={{ color: NOTION.textSubtle, fontSize: 9.5 }}
-                xAxisLabelTextStyle={{
-                  color: NOTION.textMuted,
-                  fontSize: 9.5,
-                  width: 32,
-                  textAlign: "center",
-                }}
-                showReferenceLine1
-                referenceLine1Position={80}
-                referenceLine1Config={{
-                  color: NOTION.green,
-                  dashWidth: 4,
-                  dashGap: 4,
-                  thickness: 1.25,
-                }}
-              />
+            <View style={[styles.chartRow, { width: innerWidth }]}>
+              {/* Sticky Y-Axis (never scrolls off-screen) */}
+              <View style={styles.stickyYAxis}>
+                {["100%", "75%", "50%", "25%", "0%"].map((lbl) => (
+                  <Text key={lbl} style={styles.yAxisLabel}>
+                    {lbl}
+                  </Text>
+                ))}
+              </View>
 
-              {activePoint && (
-                <View
-                  pointerEvents="none"
-                  style={[
-                    styles.plotOverlay,
-                    { left: Y_AXIS_WIDTH, width: plotWidth },
-                  ]}
+              {/* Scrollable Plot Viewport */}
+              <View style={[styles.plotViewport, { width: plotViewportWidth }]}>
+                <ScrollView
+                  ref={scrollRef}
+                  horizontal
+                  scrollEnabled={isScrollable && dragMode === "pan"}
+                  showsHorizontalScrollIndicator={false}
+                  bounces={false}
+                  scrollEventThrottle={16}
+                  onContentSizeChange={handleContentSizeChange}
+                  onScrollBeginDrag={() => {
+                    if (scrubIndex !== null) setScrubIndex(null);
+                  }}
+                  onScroll={(e) => {
+                    scrollXRef.current = e.nativeEvent.contentOffset.x;
+                  }}
                 >
-                  <View style={[styles.scrubLine, { left: scrubX }]} />
                   <View
+                    style={{ width: chartContentWidth, position: "relative" }}
+                  >
+                    <LineChart
+                      areaChart
+                      curved
+                      disableScroll
+                      isAnimated={false}
+                      hideYAxisText
+                      yAxisThickness={0}
+                      yAxisLabelWidth={0}
+                      data={visibleChartData}
+                      maxValue={100}
+                      noOfSections={4}
+                      stepValue={25}
+                      height={CHART_HEIGHT}
+                      width={chartContentWidth}
+                      spacing={pointSpacing}
+                      initialSpacing={INITIAL_SPACING}
+                      endSpacing={END_SPACING}
+                      color={NOTION.blueText}
+                      thickness={2.5}
+                      startFillColor="rgba(82, 156, 202, 0.28)"
+                      endFillColor="rgba(82, 156, 202, 0.01)"
+                      startOpacity={0.9}
+                      endOpacity={0.05}
+                      dataPointsColor={NOTION.orange}
+                      dataPointsRadius={3.8}
+                      rulesType="dashed"
+                      rulesColor="#2B2B2B"
+                      dashWidth={4}
+                      dashGap={4}
+                      xAxisColor={NOTION.border}
+                      xAxisLabelTextStyle={{
+                        color: NOTION.textMuted,
+                        fontSize: 9.5,
+                        width: 38,
+                        textAlign: "center",
+                      }}
+                      showReferenceLine1
+                      referenceLine1Position={80}
+                      referenceLine1Config={{
+                        color: NOTION.green,
+                        dashWidth: 4,
+                        dashGap: 4,
+                        thickness: 1.25,
+                      }}
+                    />
+
+                    {/* Vertical Indicator Line Glued to Exact Data Point */}
+                    {activePoint && (
+                      <View
+                        pointerEvents="none"
+                        style={[styles.scrubLine, { left: scrubContentX }]}
+                      />
+                    )}
+
+                    {/* Tap-to-Inspect Surface in Pan Mode (yields cleanly to ScrollView drags) */}
+                    {!isScrubActive && (
+                      <Pressable
+                        style={styles.contentTapOverlay}
+                        onPress={handleTapPoint}
+                      />
+                    )}
+                  </View>
+                </ScrollView>
+
+                {/* Continuous Scrub Surface in Scrub Mode (or when <= 6 days) */}
+                {isScrubActive && (
+                  <View
+                    style={styles.viewportScrubOverlay}
+                    {...panResponder.panHandlers}
+                  />
+                )}
+
+                {/* Floating Tooltip Pinned Inside Visible Viewport */}
+                {activePoint && (
+                  <View
+                    pointerEvents="none"
                     style={[
                       styles.tooltip,
                       tooltipOnLeft ? { left: 8 } : { right: 8 },
@@ -365,30 +508,72 @@ export default function AnalyticsCard({
                         : ""}
                     </Text>
                   </View>
-                </View>
-              )}
-
-              <View
-                style={[
-                  styles.plotOverlay,
-                  { left: Y_AXIS_WIDTH, width: plotWidth },
-                ]}
-                {...panResponder.panHandlers}
-              />
+                )}
+              </View>
             </View>
 
+            {/* Footer Legend + Optional Pager for >90 Days History */}
             <View style={styles.legendRow}>
               <View style={styles.legendItem}>
                 <View
                   style={[styles.legendDot, { backgroundColor: NOTION.green }]}
                 />
-                <Text style={styles.legendText}>80% target</Text>
+                <Text style={styles.legendText}>
+                  80% · {allChartData.length}d
+                </Text>
               </View>
-              <Text style={styles.legendHint}>
-                {activePoint
-                  ? `${activePoint.fullLabel} · ${activePoint.value}%`
-                  : "Drag graph to inspect"}
-              </Text>
+
+              {totalPages > 1 ? (
+                <View style={styles.pagerRow}>
+                  <TouchableOpacity
+                    disabled={pageOffset >= totalPages - 1}
+                    onPress={() => {
+                      fireHaptic("selection");
+                      setPageOffset((p) => Math.min(totalPages - 1, p + 1));
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.pagerText,
+                        pageOffset >= totalPages - 1 && styles.pagerDisabled,
+                      ]}
+                    >
+                      ← Older
+                    </Text>
+                  </TouchableOpacity>
+                  <Text style={styles.legendHint}>
+                    {pageOffset === 0
+                      ? "Latest"
+                      : `-${pageOffset * PAGE_SIZE}d`}
+                  </Text>
+                  <TouchableOpacity
+                    disabled={pageOffset === 0}
+                    onPress={() => {
+                      fireHaptic("selection");
+                      setPageOffset((p) => Math.max(0, p - 1));
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.pagerText,
+                        pageOffset === 0 && styles.pagerDisabled,
+                      ]}
+                    >
+                      Newer →
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <Text style={styles.legendHint}>
+                  {activePoint
+                    ? `${activePoint.fullLabel} · ${activePoint.value}%`
+                    : isScrollable
+                      ? dragMode === "pan"
+                        ? "Drag to scroll · Tap point"
+                        : "Drag to scrub · Tap Scrub to scroll"
+                      : "Drag graph to inspect"}
+                </Text>
+              )}
             </View>
           </>
         ) : (
@@ -504,6 +689,12 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     alignItems: "center",
     marginBottom: 10,
+    gap: 6,
+  },
+  leftControls: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   segmentedControl: {
     flexDirection: "row",
@@ -514,7 +705,7 @@ const styles = StyleSheet.create({
     borderColor: NOTION.border,
   },
   segmentBtn: {
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 3,
     borderRadius: 4,
   },
@@ -529,12 +720,32 @@ const styles = StyleSheet.create({
   segmentTextActive: {
     color: NOTION.text,
   },
+  modePill: {
+    backgroundColor: NOTION.bg,
+    borderWidth: 1,
+    borderColor: NOTION.border,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 5,
+  },
+  modePillActive: {
+    backgroundColor: NOTION.orangeBg,
+    borderColor: "rgba(255, 163, 68, 0.4)",
+  },
+  modePillText: {
+    fontSize: 10.5,
+    fontWeight: "600",
+    color: NOTION.textMuted,
+  },
+  modePillTextActive: {
+    color: NOTION.orange,
+  },
   statsRow: {
     flexDirection: "row",
-    gap: 6,
+    gap: 5,
   },
   statPill: {
-    paddingHorizontal: 8,
+    paddingHorizontal: 7,
     paddingVertical: 3,
     borderRadius: 4,
   },
@@ -557,18 +768,45 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: "600",
   },
-  chartWrapper: {
-    position: "relative",
+  chartRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
   },
-  plotOverlay: {
+  stickyYAxis: {
+    width: Y_AXIS_WIDTH,
+    height: CHART_HEIGHT,
+    marginTop: 10,
+    justifyContent: "space-between",
+    alignItems: "flex-end",
+    paddingRight: 6,
+  },
+  yAxisLabel: {
+    color: NOTION.textSubtle,
+    fontSize: 9.5,
+    lineHeight: 11,
+  },
+  plotViewport: {
+    position: "relative",
+    overflow: "hidden",
+  },
+  contentTapOverlay: {
     position: "absolute",
     top: 0,
-    bottom: 22,
+    left: 0,
+    right: 0,
+    bottom: 20,
+  },
+  viewportScrubOverlay: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 20,
   },
   scrubLine: {
     position: "absolute",
-    top: 4,
-    bottom: 0,
+    top: 6,
+    bottom: 22,
     width: 1.5,
     backgroundColor: NOTION.orange,
   },
@@ -670,5 +908,19 @@ const styles = StyleSheet.create({
     fontSize: 10,
     flexShrink: 1,
     textAlign: "right",
+  },
+  pagerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  pagerText: {
+    color: NOTION.blueText,
+    fontSize: 10.5,
+    fontWeight: "600",
+  },
+  pagerDisabled: {
+    color: NOTION.textSubtle,
+    opacity: 0.45,
   },
 });
