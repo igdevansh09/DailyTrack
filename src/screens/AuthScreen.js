@@ -291,7 +291,7 @@ export default function AuthScreen({ onAuthSuccess }) {
                   <Text style={styles.atPrefix}>@</Text>
                   <TextInput
                     style={styles.handleInput}
-                    placeholder="devansh_09"
+                    placeholder="boss_r15"
                     placeholderTextColor={NOTION.textSubtle}
                     value={username}
                     onChangeText={(val) =>
@@ -309,7 +309,7 @@ export default function AuthScreen({ onAuthSuccess }) {
                 <TextInput
                   ref={displayNameRef}
                   style={styles.input}
-                  placeholder="Devansh"
+                  placeholder="Nikhil"
                   placeholderTextColor={NOTION.textSubtle}
                   value={displayName}
                   onChangeText={setDisplayName}
